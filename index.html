@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工站扫码</title>
+<style>
+  :root { --bg:#fff; --fg:#1f2329; --muted:#646a73; --line:#dee0e3; --ok:#2ea121; --ng:#e22e28; --okbg:#e4f5e1; --ngbg:#fde2e2; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color:var(--fg); background:var(--bg); padding:12px; }
+  h1 { font-size:16px; margin:0 0 8px; }
+  label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
+  select, input { width:100%; font-size:18px; padding:10px; border:1px solid var(--line); border-radius:6px; }
+  input:focus, select:focus { outline:2px solid #3370ff; border-color:#3370ff; }
+  .status { margin-top:8px; font-size:12px; color:var(--muted); }
+  .status.err { color:var(--ng); } .status.ok { color:var(--ok); }
+  .counts { display:flex; gap:8px; margin:12px 0 6px; }
+  .counts div { flex:1; text-align:center; border-radius:6px; padding:6px; font-weight:600; }
+  .counts .o { background:var(--okbg); color:var(--ok); } .counts .n { background:var(--ngbg); color:var(--ng); }
+  #log .row { display:grid; grid-template-columns: 62px 1fr auto 36px; gap:6px; padding:4px 2px; border-bottom:1px solid var(--line); font-size:12px; }
+  #log .row .c { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family: ui-monospace, Consolas, monospace; }
+  #log .row .r { font-weight:700; text-align:right; } #log .ok .r { color:var(--ok); } #log .ng .r { color:var(--ng); }
+  .popup { display:none; position:fixed; inset:0; z-index:9; align-items:center; justify-content:center; flex-direction:column; text-align:center; padding:20px; color:#fff; }
+  .popup.show { display:flex; }
+  .popup.ok { background:var(--ok); } .popup.ng { background:var(--ng); } .popup.wait { background:#3370ff; } .popup.err { background:#8f959e; }
+  #popup-title { font-size:64px; font-weight:800; line-height:1.1; }
+  #popup-code { font: 600 18px ui-monospace, Consolas, monospace; margin:8px 0 12px; word-break:break-all; }
+  #popup-lines { list-style:none; padding:0; margin:0; font-size:16px; }
+  #popup-hint { margin-top:18px; font-size:12px; opacity:.85; }
+</style>
+</head>
+<body>
+  <h1>工站扫码</h1>
+  <label for="station">工站</label>
+  <select id="station"></select>
+  <label for="code">条码（扫码枪扫入，自动回车提交）</label>
+  <input id="code" autocomplete="off" disabled placeholder="等待连接…">
+  <div id="status" class="status">正在连接多维表格…</div>
+  <div class="counts"><div class="o">OK <span id="cnt-ok">0</span></div><div class="n">NG <span id="cnt-ng">0</span></div></div>
+  <div id="log"></div>
+  <div id="popup" class="popup" role="alertdialog" aria-live="assertive">
+    <div id="popup-title"></div>
+    <div id="popup-code"></div>
+    <ul id="popup-lines"></ul>
+    <div id="popup-hint"></div>
+  </div>
+  <script type="module">
+import { bitable } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/+esm';
+
+const TABLE = '扫码记录';
+const F = { code: '条码', station: '工站', len: '位数校验', pre: '前6位校验', dup: '重码校验', result: '结果' };
+const STATIONS = ['链路测试', '飞行测试', '包装'];
+
+const $ = (id) => document.getElementById(id);
+const input = $('code');
+const stationSel = $('station');
+const popup = $('popup');
+const log = $('log');
+
+let table, fields = {}, stationOptions = [];
+let busy = false;
+let counts = { OK: 0, NG: 0 };
+
+function savedStation() {
+  const fromUrl = new URLSearchParams(location.search).get('station');
+  if (fromUrl && STATIONS.includes(fromUrl)) return { value: fromUrl, locked: true };
+  try { const s = localStorage.getItem('scan-station'); if (STATIONS.includes(s)) return { value: s, locked: false }; } catch (e) {}
+  return { value: STATIONS[0], locked: false };
+}
+
+function beep(ok) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const tones = ok ? [[880, 0.12]] : [[300, 0.18], [0, 0.06], [300, 0.18], [0, 0.06], [300, 0.3]];
+    let t = ctx.currentTime;
+    for (const [f, d] of tones) {
+      if (f) { const o = ctx.createOscillator(); const g = ctx.createGain(); o.frequency.value = f; o.type = ok ? 'sine' : 'square'; g.gain.value = 0.2; o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + d); }
+      t += d;
+    }
+  } catch (e) {}
+}
+
+function showPopup(kind, code, lines) {
+  popup.className = 'popup show ' + kind;
+  $('popup-title').textContent = kind === 'ok' ? 'OK' : kind === 'ng' ? 'NG' : kind === 'wait' ? '校验中…' : '出错';
+  $('popup-code').textContent = code;
+  $('popup-lines').innerHTML = '';
+  for (const l of lines) { const li = document.createElement('li'); li.textContent = l; $('popup-lines').appendChild(li); }
+  $('popup-hint').textContent = kind === 'wait' ? '' : '直接扫下一个条码，或按 Esc 关闭';
+}
+function hidePopup() { popup.className = 'popup'; input.focus(); }
+
+function addLog(code, station, res, detail) {
+  const row = document.createElement('div');
+  row.className = 'row ' + (res === 'OK' ? 'ok' : 'ng');
+  const t = new Date().toTimeString().slice(0, 8);
+  row.innerHTML = `<span class="t">${t}</span><span class="c"></span><span class="s">${station}</span><span class="r">${res}</span>`;
+  row.querySelector('.c').textContent = code;
+  if (detail) row.title = detail;
+  log.prepend(row);
+  while (log.children.length > 30) log.lastChild.remove();
+  if (res === 'OK' || res === 'NG') counts[res]++;
+  $('cnt-ok').textContent = counts.OK; $('cnt-ng').textContent = counts.NG;
+}
+
+async function init() {
+  const st = savedStation();
+  stationSel.innerHTML = STATIONS.map((s) => `<option${s === st.value ? ' selected' : ''}>${s}</option>`).join('');
+  stationSel.disabled = st.locked;
+  stationSel.addEventListener('change', () => { try { localStorage.setItem('scan-station', stationSel.value); } catch (e) {} input.focus(); });
+
+  try {
+    table = await Promise.race([
+      bitable.base.getTable(TABLE),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('10 秒内没有连上')), 10000)),
+    ]);
+    for (const [k, name] of Object.entries(F)) fields[k] = await table.getFieldByName(name);
+    stationOptions = await fields.station.getOptions();
+    $('status').textContent = '已连接「' + TABLE + '」，请扫码';
+    $('status').className = 'status ok';
+  } catch (e) {
+    $('status').textContent = '连接多维表格失败：' + (e && e.message ? e.message : e) + '（请确认插件是在本多维表格中打开）';
+    $('status').className = 'status err';
+    return;
+  }
+  input.disabled = false;
+  input.focus();
+}
+
+async function readResult(recordId) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const r = (await table.getCellString(fields.result.id, recordId)) || '';
+    if (r.trim()) {
+      const [len, pre, dup] = await Promise.all([
+        table.getCellString(fields.len.id, recordId),
+        table.getCellString(fields.pre.id, recordId),
+        table.getCellString(fields.dup.id, recordId),
+      ]);
+      return { result: r.trim(), len, pre, dup };
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return null;
+}
+
+async function submit(code) {
+  if (busy || !code) return;
+  busy = true;
+  const station = stationSel.value;
+  const opt = stationOptions.find((o) => o.name === station);
+  showPopup('wait', code, [station]);
+  try {
+    if (!opt) throw new Error('工站选项「' + station + '」在表里不存在');
+    const recordId = await table.addRecord({
+      fields: {
+        [fields.code.id]: [{ type: 'text', text: code }],
+        [fields.station.id]: { id: opt.id, text: opt.name },
+      },
+    });
+    const res = await readResult(recordId);
+    if (!res) {
+      showPopup('err', code, ['已写入，但 8 秒内没拿到校验结果', '请在表格里查看这一条']);
+      addLog(code, station, '?', '');
+    } else {
+      const ok = res.result.toUpperCase() === 'OK';
+      const lines = ok ? [station + ' · 全部校验通过'] : [
+        '位数校验：' + res.len, '前6位校验：' + res.pre, '重码校验：' + res.dup,
+      ];
+      showPopup(ok ? 'ok' : 'ng', code, lines);
+      beep(ok);
+      addLog(code, station, ok ? 'OK' : 'NG', lines.join('；'));
+      if (ok) setTimeout(() => { if (popup.classList.contains('ok')) hidePopup(); }, 1500);
+    }
+  } catch (e) {
+    showPopup('err', code, ['写入失败：' + (e && e.message ? e.message : e)]);
+    beep(false);
+    addLog(code, station, '错误', '');
+  } finally {
+    busy = false;
+    input.value = '';
+    input.focus();
+  }
+}
+
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); submit(input.value.trim()); }
+  else if (e.key === 'Escape') hidePopup();
+  else if (popup.classList.contains('show') && !busy && e.key.length === 1) popup.className = 'popup';
+});
+popup.addEventListener('click', hidePopup);
+document.addEventListener('click', (e) => { if (e.target !== stationSel) setTimeout(() => input.focus(), 0); });
+
+init();
+
+</script>
+</body>
+</html>
