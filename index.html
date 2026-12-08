@@ -231,9 +231,12 @@ async function init() {
   focusInput();
 }
 
+const WAIT_MS = 30000; // 跨表公式（按工站取规则）有时要算十几秒
 async function readResult(recordId) {
-  const deadline = Date.now() + 8000;
+  const start = Date.now(), deadline = start + WAIT_MS;
   while (Date.now() < deadline) {
+    const sec = Math.floor((Date.now() - start) / 1000);
+    if (sec >= 3) $('popup-hint').textContent = '表格正在计算校验结果… ' + sec + ' 秒';
     const r = (await table.getCellString(fields.result.id, recordId)) || '';
     if (r.trim()) {
       const [len, pre, dup] = await Promise.all([
@@ -264,7 +267,7 @@ async function submit(code) {
     });
     const res = await readResult(recordId);
     if (!res) {
-      showPopup('err', code, ['已写入，但 8 秒内没拿到校验结果', '请在表格里查看这一条']);
+      showPopup('err', code, ['已写入，但 30 秒内没拿到校验结果', '请在表格里查看这一条']);
       addLog(code, station, '?', '');
     } else {
       const ok = res.result.toUpperCase() === 'OK';
