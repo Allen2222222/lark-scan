@@ -54,6 +54,12 @@
 <body>
   <h1>工站扫码</h1>
   <div class="modes"><button id="m-check" type="button" class="on">扫码校验</button><button id="m-def" type="button">不良登记</button></div>
+  <div id="setup" hidden style="margin:8px 0;padding:10px;border:1px dashed #f77234;border-radius:6px;font-size:13px">
+    <div id="setup-msg"></div>
+    <button id="setup-btn" class="btn" type="button" style="margin-top:8px;padding:8px 12px;background:#f77234;border-color:#f77234">一键创建</button>
+  </div>
+  <label for="staff">员工姓名（必选，名单在「员工名单」表里添加）</label>
+  <select id="staff"><option value="">请选择员工</option></select>
   <label for="station">工站</label>
   <select id="station"></select>
   <label for="code" id="code-label">条码（扫码枪扫入自动提交；手机点右边 📷 按钮）</label>
@@ -94,13 +100,68 @@ const log = $('log');
 let table, fields = {}, stationOptions = [];
 let busy = false;
 let counts = { OK: 0, NG: 0 };
+// ---------- 员工 ----------
+const STAFF_TABLE = '员工名单', OP_FIELD = '操作员';
+let staffTable, staffList = [], opField = null, regOpField = null;
+const staffSel = $('staff');
+function curStaff() { return staffList.find((x) => x.id === staffSel.value) || null; }
+function opValue(s) { return { recordIds: [s.id], tableId: staffTable.id, text: s.name, type: 'text' }; }
+async function loadStaff() {
+  if (!staffTable) return;
+  const metas = await staffTable.getFieldMetaList();
+  const pk = metas.find((m) => m.isPrimary) || metas[0];
+  const ids = await staffTable.getRecordIdList();
+  staffList = (await Promise.all(ids.map(async (id) => ({ id, name: ((await staffTable.getCellString(pk.id, id)) || '').trim() })))).filter((x) => x.name);
+  const sig = staffList.map((x) => x.id + ':' + x.name).join('|');
+  if (sig === staffSel.dataset.sig) { updateGate(); return; } // 名单没变就不重建下拉，避免打断选择
+  staffSel.dataset.sig = sig;
+  let keep = staffSel.value;
+  if (!keep) { try { keep = localStorage.getItem('scan-staff') || ''; } catch (e) {} }
+  staffSel.innerHTML = '<option value="">请选择员工</option>' + staffList.map((x) => `<option value="${x.id}">${x.name.replace(/</g, '&lt;')}</option>`).join('');
+  if (staffList.some((x) => x.id === keep)) staffSel.value = keep;
+  updateGate();
+}
+function updateGate() {
+  const ok = !!curStaff() && !!opField;
+  input.disabled = !ok; $('cam-btn').disabled = !ok; $('photo-btn').disabled = !ok;
+  input.placeholder = !opField ? '请先完成上方的初始化' : !staffList.length ? '「员工名单」表里还没有员工，请先添加' : !curStaff() ? '请先选择员工姓名' : (touch ? '扫码枪扫入或手动输入后回车' : '请扫码…');
+  if (ok) focusInput();
+}
+async function checkSetup() {
+  const missing = [];
+  try { staffTable = await bitable.base.getTable(STAFF_TABLE); } catch (e) { staffTable = null; missing.push('「员工名单」表'); }
+  try { opField = await table.getFieldByName(OP_FIELD); } catch (e) { opField = null; missing.push('「扫码记录」的「操作员」字段'); }
+  if (regTable) { try { regOpField = await regTable.getFieldByName(OP_FIELD); } catch (e) { regOpField = null; missing.push('「不良品登记」的「操作员」字段'); } }
+  $('setup').hidden = missing.length === 0;
+  $('setup-msg').textContent = '扫码需要记录员工，还缺：' + missing.join('、') + '。点下面按钮自动创建（只新增，不改动已有数据）。';
+  return missing.length === 0;
+}
+async function runSetup() {
+  $('setup-btn').disabled = true; $('setup-btn').textContent = '创建中…';
+  try {
+    if (!staffTable) {
+      const r = await bitable.base.addTable({ name: STAFF_TABLE, fields: [{ name: '姓名', type: 1 }] });
+      staffTable = await bitable.base.getTableById(r.tableId);
+    }
+    const linkCfg = { type: 18, name: OP_FIELD, property: { tableId: staffTable.id, multiple: false } };
+    if (!opField) { await table.addField(linkCfg); }
+    if (regTable && !regOpField) { await regTable.addField(linkCfg); }
+    await checkSetup();
+    if (opField) await loadStaff();
+    $('setup-btn').textContent = '一键创建';
+  } catch (e) {
+    $('setup-msg').textContent = '创建失败：' + (e && e.message ? e.message : e);
+    $('setup-btn').textContent = '重试';
+  }
+  $('setup-btn').disabled = false;
+}
 // ---------- 不良登记 ----------
 const REG_TABLE = '不良品登记', DEF_TABLE = '不良缺陷库';
 let mode = 'check', regTable, regF = {}, regStationOpts = [], regTimeIsDate = false, defects = [], defTableId = '', regReady = false;
 const LABEL_CHECK = '条码（扫码枪扫入自动提交；手机点右边 📷 按钮）';
 const LABEL_DEF = '不良品 SN（扫入后在弹窗里选不良现象）';
 const touch = window.matchMedia && matchMedia('(pointer:coarse)').matches;
-function focusInput() { if (!touch && !camOn) input.focus(); }
+function focusInput() { if (!touch && !camOn && !input.disabled) input.focus(); }
 
 // ---------- 摄像头扫码（手机 / 带摄像头的电脑） ----------
 const QR_LIB = 'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js';
@@ -217,6 +278,7 @@ function setMode(m) {
 }
 function handleCode(code) {
   if (!code || busy) return;
+  if (!curStaff()) { showPopup('err', '请先选择员工', ['在上方「员工姓名」里选择自己后再扫码']); beep(false); return; }
   if (mode === 'def') openDefPicker(code); else submit(code);
 }
 function openDefPicker(code) {
@@ -249,6 +311,7 @@ async function registerDefect(code, station, d) {
     const opt = regStationOpts.find((o) => o.name === station);
     if (opt) v[regF.station.id] = { id: opt.id, text: opt.name };
     if (regF.time && regTimeIsDate) v[regF.time.id] = Date.now();
+    if (regOpField && curStaff()) v[regOpField.id] = opValue(curStaff());
     await regTable.addRecord({ fields: v });
     showPopup('reg', code, [station + ' · ' + d.name, '已登记到「不良品登记」']);
     beep(true);
@@ -315,12 +378,9 @@ async function init() {
     $('status').className = 'status err';
     return;
   }
-  input.disabled = false;
-  input.placeholder = touch ? '扫码枪扫入或手动输入后回车' : '请扫码…';
-  $('cam-btn').disabled = false; $('photo-btn').disabled = false;
   if (!camAllowed()) { $('cam-btn').textContent = '📷 拍照扫码'; $('photo-btn').parentElement.hidden = true; }
   await initReg();
-  focusInput();
+  if (await checkSetup()) await loadStaff(); else updateGate();
 }
 
 const WAIT_MS = 30000; // 跨表公式（按工站取规则）有时要算十几秒
@@ -351,12 +411,14 @@ async function submit(code) {
   showPopup('wait', code, [station]);
   try {
     if (!opt) throw new Error('工站选项「' + station + '」在表里不存在');
-    const recordId = await table.addRecord({
-      fields: {
-        [fields.code.id]: [{ type: 'text', text: code }],
-        [fields.station.id]: { id: opt.id, text: opt.name },
-      },
-    });
+    const st = curStaff();
+    if (!st) throw new Error('没有选择员工');
+    const fv = {
+      [fields.code.id]: [{ type: 'text', text: code }],
+      [fields.station.id]: { id: opt.id, text: opt.name },
+    };
+    if (opField) fv[opField.id] = opValue(st);
+    const recordId = await table.addRecord({ fields: fv });
     const res = await readResult(recordId);
     if (!res) {
       showPopup('err', code, ['已写入，但 30 秒内没拿到校验结果', '请在表格里查看这一条']);
@@ -390,13 +452,16 @@ input.addEventListener('keydown', (e) => {
   else if (popup.classList.contains('show') && !busy && e.key.length === 1) popup.className = 'popup';
 });
 popup.addEventListener('click', (e) => { if (busy || e.target.closest('#popup-defs')) return; hidePopup(); });
+staffSel.addEventListener('change', () => { try { localStorage.setItem('scan-staff', staffSel.value); } catch (e) {} updateGate(); });
+staffSel.addEventListener('focus', () => { loadStaff().catch(() => {}); });
+$('setup-btn').addEventListener('click', (e) => { e.stopPropagation(); runSetup(); });
 $('m-check').addEventListener('click', (e) => { e.stopPropagation(); setMode('check'); });
 $('m-def').addEventListener('click', (e) => { e.stopPropagation(); setMode('def'); });
 $('cam-btn').addEventListener('click', (e) => { e.stopPropagation(); openCam(); });
 $('cam-close').addEventListener('click', (e) => { e.stopPropagation(); closeCam().then(focusInput); });
 $('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); pickPhoto(); });
 $('photo-in').addEventListener('change', () => scanPhoto($('photo-in').files[0]));
-document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== input) setTimeout(focusInput, 0); });
+document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== staffSel && e.target !== input) setTimeout(focusInput, 0); });
 
 init();
 
