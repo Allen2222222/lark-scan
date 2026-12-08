@@ -45,7 +45,7 @@
   <h1>工站扫码</h1>
   <label for="station">工站</label>
   <select id="station"></select>
-  <label for="code">条码（扫码枪扫入自动提交；手机点「摄像头扫码」）</label>
+  <label for="code">条码（扫码枪扫入自动提交；手机点右边 📷 按钮）</label>
   <div class="inrow">
     <input id="code" autocomplete="off" disabled placeholder="等待连接…">
     <button id="cam-btn" class="btn" type="button" disabled>📷 摄像头扫码</button>
@@ -102,7 +102,16 @@ function scanConfig() {
   const formats = F ? [F.QR_CODE, F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.UPC_A, F.ITF, F.DATA_MATRIX, F.CODABAR].filter((x) => x !== undefined) : undefined;
   return { formatsToSupport: formats, verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } };
 }
+function camAllowed() {
+  try {
+    const fp = document.permissionsPolicy || document.featurePolicy;
+    if (fp && fp.allowsFeature && !fp.allowsFeature('camera')) return false;
+  } catch (e) {}
+  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+}
+function pickPhoto() { $('photo-in').value = ''; $('photo-in').click(); }
 async function openCam() {
+  if (!camAllowed()) { pickPhoto(); return; } // 嵌在 Lark 里不允许实时摄像头时，直接调起手机相机拍照识别
   $('cam').className = 'cam show'; $('cam-msg').textContent = '正在打开摄像头…';
   camOn = true; camPaused = false; lastCode = '';
   try {
@@ -218,6 +227,7 @@ async function init() {
   input.disabled = false;
   input.placeholder = touch ? '扫码枪扫入或手动输入后回车' : '请扫码…';
   $('cam-btn').disabled = false; $('photo-btn').disabled = false;
+  if (!camAllowed()) { $('cam-btn').textContent = '📷 拍照扫码'; $('photo-btn').parentElement.hidden = true; }
   focusInput();
 }
 
@@ -286,7 +296,7 @@ input.addEventListener('keydown', (e) => {
 popup.addEventListener('click', hidePopup);
 $('cam-btn').addEventListener('click', (e) => { e.stopPropagation(); openCam(); });
 $('cam-close').addEventListener('click', (e) => { e.stopPropagation(); closeCam().then(focusInput); });
-$('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); $('photo-in').value = ''; $('photo-in').click(); });
+$('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); pickPhoto(); });
 $('photo-in').addEventListener('change', () => scanPhoto($('photo-in').files[0]));
 document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== input) setTimeout(focusInput, 0); });
 
