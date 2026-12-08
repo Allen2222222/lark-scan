@@ -27,17 +27,39 @@
   #popup-code { font: 600 18px ui-monospace, Consolas, monospace; margin:8px 0 12px; word-break:break-all; }
   #popup-lines { list-style:none; padding:0; margin:0; font-size:16px; }
   #popup-hint { margin-top:18px; font-size:12px; opacity:.85; }
+  .inrow { display:flex; gap:6px; }
+  .inrow input { flex:1; min-width:0; }
+  .btn { flex:none; font-size:15px; padding:0 12px; border:1px solid #3370ff; background:#3370ff; color:#fff; border-radius:6px; cursor:pointer; white-space:nowrap; }
+  .btn.ghost { background:#fff; color:#3370ff; }
+  .btn:disabled { opacity:.5; cursor:default; }
+  .cam { display:none; position:fixed; inset:0; z-index:8; background:#000; flex-direction:column; }
+  .cam.show { display:flex; }
+  #cam-view { flex:1; min-height:0; overflow:hidden; display:flex; align-items:center; justify-content:center; }
+  #cam-view video { width:100% !important; height:auto !important; max-height:100%; object-fit:cover; }
+  .cam-bar { display:flex; gap:8px; padding:10px; background:#1f2329; color:#fff; align-items:center; }
+  .cam-bar .msg { flex:1; font-size:13px; }
+  .cam-bar .btn { padding:8px 14px; }
 </style>
 </head>
 <body>
   <h1>工站扫码</h1>
   <label for="station">工站</label>
   <select id="station"></select>
-  <label for="code">条码（扫码枪扫入，自动回车提交）</label>
-  <input id="code" autocomplete="off" disabled placeholder="等待连接…">
+  <label for="code">条码（扫码枪扫入自动提交；手机点「摄像头扫码」）</label>
+  <div class="inrow">
+    <input id="code" autocomplete="off" disabled placeholder="等待连接…">
+    <button id="cam-btn" class="btn" type="button" disabled>📷 摄像头扫码</button>
+  </div>
+  <div style="margin-top:6px"><button id="photo-btn" class="btn ghost" type="button" disabled style="width:100%;padding:8px">🖼 拍照识别（摄像头打不开时用）</button>
+  <input id="photo-in" type="file" accept="image/*" capture="environment" hidden></div>
   <div id="status" class="status">正在连接多维表格…</div>
   <div class="counts"><div class="o">OK <span id="cnt-ok">0</span></div><div class="n">NG <span id="cnt-ng">0</span></div></div>
   <div id="log"></div>
+  <div id="cam" class="cam">
+    <div id="cam-view"></div>
+    <div class="cam-bar"><span id="cam-msg" class="msg">对准条码/二维码…</span><button id="cam-close" class="btn ghost" type="button">关闭</button></div>
+  </div>
+  <div id="cam-reader" hidden></div>
   <div id="popup" class="popup" role="alertdialog" aria-live="assertive">
     <div id="popup-title"></div>
     <div id="popup-code"></div>
@@ -60,6 +82,76 @@ const log = $('log');
 let table, fields = {}, stationOptions = [];
 let busy = false;
 let counts = { OK: 0, NG: 0 };
+const touch = window.matchMedia && matchMedia('(pointer:coarse)').matches;
+function focusInput() { if (!touch && !camOn) input.focus(); }
+
+// ---------- 摄像头扫码（手机 / 带摄像头的电脑） ----------
+const QR_LIB = 'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js';
+let libPromise, scanner, camOn = false, camPaused = false, lastCode = '', lastAt = 0;
+function loadLib() {
+  if (window.Html5Qrcode) return Promise.resolve();
+  if (!libPromise) libPromise = new Promise((res, rej) => {
+    const s = document.createElement('script'); s.src = QR_LIB; s.onload = res;
+    s.onerror = () => { libPromise = null; rej(new Error('扫码组件加载失败，请检查网络')); };
+    document.head.appendChild(s);
+  });
+  return libPromise;
+}
+function scanConfig() {
+  const F = window.Html5QrcodeSupportedFormats;
+  const formats = F ? [F.QR_CODE, F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.UPC_A, F.ITF, F.DATA_MATRIX, F.CODABAR].filter((x) => x !== undefined) : undefined;
+  return { formatsToSupport: formats, verbose: false, experimentalFeatures: { useBarCodeDetectorIfSupported: true } };
+}
+async function openCam() {
+  $('cam').className = 'cam show'; $('cam-msg').textContent = '正在打开摄像头…';
+  camOn = true; camPaused = false; lastCode = '';
+  try {
+    await loadLib();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('当前环境不支持摄像头');
+    scanner = new Html5Qrcode('cam-view', scanConfig());
+    const w = Math.min(window.innerWidth, 480);
+    await scanner.start({ facingMode: 'environment' },
+      { fps: 10, qrbox: { width: Math.round(w * 0.8), height: Math.round(w * 0.5) } },
+      onCamCode, () => {});
+    $('cam-msg').textContent = '对准条码/二维码，识别后自动提交 · ' + stationSel.value;
+  } catch (e) {
+    const m = (e && (e.message || e.name)) || String(e);
+    await closeCam();
+    showPopup('err', '摄像头打不开', [m.includes('Permission') || m.includes('NotAllowed') ? '没有摄像头权限（请在 Lark/浏览器里允许相机）' : m, '可以改用「拍照识别」']);
+  }
+}
+async function closeCam() {
+  camOn = false;
+  try { if (scanner) { if (scanner.isScanning) await scanner.stop(); scanner.clear(); } } catch (e) {}
+  scanner = null; $('cam').className = 'cam'; $('cam-view').innerHTML = '';
+}
+function onCamCode(text) {
+  const code = (text || '').trim();
+  if (!code || busy || camPaused) return;
+  if (code === lastCode) return; // 同一次摄像头会话里，同一个码只提交一次
+  lastCode = code; lastAt = Date.now();
+  camPaused = true; try { scanner.pause(true); } catch (e) {}
+  submit(code);
+}
+function resumeCam() {
+  if (!camOn || !scanner) return;
+  camPaused = false; lastAt = Date.now();
+  try { scanner.resume(); } catch (e) {}
+}
+async function scanPhoto(file) {
+  if (!file) return;
+  showPopup('wait', '识别图片中…', []);
+  try {
+    await loadLib();
+    const r = new Html5Qrcode('cam-reader', scanConfig());
+    const code = (await r.scanFile(file, false)).trim();
+    try { r.clear(); } catch (e) {}
+    busy = false; submit(code);
+  } catch (e) {
+    showPopup('err', '没识别到条码', ['请对准条码、拍清楚后再试']); beep(false);
+  }
+}
+
 
 function savedStation() {
   const fromUrl = new URLSearchParams(location.search).get('station');
@@ -88,7 +180,7 @@ function showPopup(kind, code, lines) {
   for (const l of lines) { const li = document.createElement('li'); li.textContent = l; $('popup-lines').appendChild(li); }
   $('popup-hint').textContent = kind === 'wait' ? '' : '直接扫下一个条码，或按 Esc 关闭';
 }
-function hidePopup() { popup.className = 'popup'; input.focus(); }
+function hidePopup() { popup.className = 'popup'; if (camOn) resumeCam(); else focusInput(); }
 
 function addLog(code, station, res, detail) {
   const row = document.createElement('div');
@@ -107,7 +199,7 @@ async function init() {
   const st = savedStation();
   stationSel.innerHTML = STATIONS.map((s) => `<option${s === st.value ? ' selected' : ''}>${s}</option>`).join('');
   stationSel.disabled = st.locked;
-  stationSel.addEventListener('change', () => { try { localStorage.setItem('scan-station', stationSel.value); } catch (e) {} input.focus(); });
+  stationSel.addEventListener('change', () => { try { localStorage.setItem('scan-station', stationSel.value); } catch (e) {} focusInput(); });
 
   try {
     table = await Promise.race([
@@ -124,8 +216,9 @@ async function init() {
     return;
   }
   input.disabled = false;
-  input.placeholder = '请扫码…';
-  input.focus();
+  input.placeholder = touch ? '扫码枪扫入或手动输入后回车' : '请扫码…';
+  $('cam-btn').disabled = false; $('photo-btn').disabled = false;
+  focusInput();
 }
 
 async function readResult(recordId) {
@@ -180,7 +273,8 @@ async function submit(code) {
   } finally {
     busy = false;
     input.value = '';
-    input.focus();
+    if (camOn && !popup.classList.contains('show')) resumeCam();
+    focusInput();
   }
 }
 
@@ -190,7 +284,11 @@ input.addEventListener('keydown', (e) => {
   else if (popup.classList.contains('show') && !busy && e.key.length === 1) popup.className = 'popup';
 });
 popup.addEventListener('click', hidePopup);
-document.addEventListener('click', (e) => { if (e.target !== stationSel) setTimeout(() => input.focus(), 0); });
+$('cam-btn').addEventListener('click', (e) => { e.stopPropagation(); openCam(); });
+$('cam-close').addEventListener('click', (e) => { e.stopPropagation(); closeCam().then(focusInput); });
+$('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); $('photo-in').value = ''; $('photo-in').click(); });
+$('photo-in').addEventListener('change', () => scanPhoto($('photo-in').files[0]));
+document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== input) setTimeout(focusInput, 0); });
 
 init();
 
