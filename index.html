@@ -39,13 +39,24 @@
   .cam-bar { display:flex; gap:8px; padding:10px; background:#1f2329; color:#fff; align-items:center; }
   .cam-bar .msg { flex:1; font-size:13px; }
   .cam-bar .btn { padding:8px 14px; }
+  .modes { display:flex; gap:0; margin:4px 0 2px; border:1px solid #3370ff; border-radius:6px; overflow:hidden; }
+  .modes button { flex:1; padding:8px; font-size:15px; border:0; background:#fff; color:#3370ff; cursor:pointer; }
+  .modes button.on { background:#3370ff; color:#fff; font-weight:600; }
+  body.defmode .modes { border-color:#f77234; } body.defmode .modes button { color:#f77234; } body.defmode .modes button.on { background:#f77234; color:#fff; }
+  .popup.def { background:#f77234; } .popup.reg { background:#d25f00; }
+  #popup-defs { display:grid; grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); gap:8px; width:100%; max-width:640px; margin-top:14px; }
+  #popup-defs:empty { display:none; }
+  #popup-defs button { padding:14px 8px; font-size:17px; font-weight:600; border:2px solid #fff; border-radius:8px; background:rgba(255,255,255,.15); color:#fff; cursor:pointer; }
+  #popup-defs button:hover { background:rgba(255,255,255,.3); }
+  #popup-defs button.sub { grid-column:1/-1; font-size:15px; background:transparent; border-style:dashed; }
 </style>
 </head>
 <body>
   <h1>工站扫码</h1>
+  <div class="modes"><button id="m-check" type="button" class="on">扫码校验</button><button id="m-def" type="button">不良登记</button></div>
   <label for="station">工站</label>
   <select id="station"></select>
-  <label for="code">条码（扫码枪扫入自动提交；手机点右边 📷 按钮）</label>
+  <label for="code" id="code-label">条码（扫码枪扫入自动提交；手机点右边 📷 按钮）</label>
   <div class="inrow">
     <input id="code" autocomplete="off" disabled placeholder="等待连接…">
     <button id="cam-btn" class="btn" type="button" disabled>📷 摄像头扫码</button>
@@ -64,6 +75,7 @@
     <div id="popup-title"></div>
     <div id="popup-code"></div>
     <ul id="popup-lines"></ul>
+    <div id="popup-defs"></div>
     <div id="popup-hint"></div>
   </div>
   <script type="module">
@@ -82,6 +94,11 @@ const log = $('log');
 let table, fields = {}, stationOptions = [];
 let busy = false;
 let counts = { OK: 0, NG: 0 };
+// ---------- 不良登记 ----------
+const REG_TABLE = '不良品登记', DEF_TABLE = '不良缺陷库';
+let mode = 'check', regTable, regF = {}, regStationOpts = [], regTimeIsDate = false, defects = [], defTableId = '', regReady = false;
+const LABEL_CHECK = '条码（扫码枪扫入自动提交；手机点右边 📷 按钮）';
+const LABEL_DEF = '不良品 SN（扫入后在弹窗里选不良现象）';
 const touch = window.matchMedia && matchMedia('(pointer:coarse)').matches;
 function focusInput() { if (!touch && !camOn) input.focus(); }
 
@@ -140,7 +157,7 @@ function onCamCode(text) {
   if (code === lastCode) return; // 同一次摄像头会话里，同一个码只提交一次
   lastCode = code; lastAt = Date.now();
   camPaused = true; try { scanner.pause(true); } catch (e) {}
-  submit(code);
+  handleCode(code);
 }
 function resumeCam() {
   if (!camOn || !scanner) return;
@@ -155,7 +172,7 @@ async function scanPhoto(file) {
     const r = new Html5Qrcode('cam-reader', scanConfig());
     const code = (await r.scanFile(file, false)).trim();
     try { r.clear(); } catch (e) {}
-    busy = false; submit(code);
+    handleCode(code);
   } catch (e) {
     showPopup('err', '没识别到条码', ['请对准条码、拍清楚后再试']); beep(false);
   }
@@ -183,11 +200,85 @@ function beep(ok) {
 
 function showPopup(kind, code, lines) {
   popup.className = 'popup show ' + kind;
-  $('popup-title').textContent = kind === 'ok' ? 'OK' : kind === 'ng' ? 'NG' : kind === 'wait' ? '校验中…' : '出错';
+  $('popup-title').textContent = kind === 'ok' ? 'OK' : kind === 'ng' ? 'NG' : kind === 'wait' ? '校验中…' : kind === 'reg' ? '已登记' : '出错';
   $('popup-code').textContent = code;
   $('popup-lines').innerHTML = '';
   for (const l of lines) { const li = document.createElement('li'); li.textContent = l; $('popup-lines').appendChild(li); }
   $('popup-hint').textContent = kind === 'wait' ? '' : '直接扫下一个条码，或按 Esc 关闭';
+  $('popup-defs').innerHTML = '';
+}
+function setMode(m) {
+  if (m === 'def' && !regReady) { showPopup('err', '不良登记不可用', [$('status').dataset.regErr || '没连上「不良品登记」表']); return; }
+  mode = m;
+  $('m-check').className = m === 'check' ? 'on' : ''; $('m-def').className = m === 'def' ? 'on' : '';
+  document.body.classList.toggle('defmode', m === 'def');
+  $('code-label').textContent = m === 'def' ? LABEL_DEF : LABEL_CHECK;
+  focusInput();
+}
+function handleCode(code) {
+  if (!code || busy) return;
+  if (mode === 'def') openDefPicker(code); else submit(code);
+}
+function openDefPicker(code) {
+  const station = stationSel.value;
+  showPopup('def', code, [station + ' · 请选择不良现象']);
+  $('popup-title').textContent = '登记不良';
+  $('popup-hint').textContent = '点空白处或按 Esc 取消';
+  const box = $('popup-defs');
+  for (const d of defects) {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = d.name;
+    b.addEventListener('click', (e) => { e.stopPropagation(); registerDefect(code, station, d); });
+    box.appendChild(b);
+  }
+}
+function addRegButton(code) {
+  if (!regReady) return;
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'sub'; b.textContent = '登记为不良品 →';
+  b.addEventListener('click', (e) => { e.stopPropagation(); openDefPicker(code); });
+  $('popup-defs').appendChild(b);
+}
+async function registerDefect(code, station, d) {
+  if (busy) return;
+  busy = true;
+  showPopup('wait', code, [station + ' · ' + d.name]);
+  try {
+    const v = {
+      [regF.code.id]: [{ type: 'text', text: code }],
+      [regF.def.id]: { recordIds: [d.id], tableId: defTableId, text: d.name, type: 'text' },
+    };
+    const opt = regStationOpts.find((o) => o.name === station);
+    if (opt) v[regF.station.id] = { id: opt.id, text: opt.name };
+    if (regF.time && regTimeIsDate) v[regF.time.id] = Date.now();
+    await regTable.addRecord({ fields: v });
+    showPopup('reg', code, [station + ' · ' + d.name, '已登记到「不良品登记」']);
+    beep(true);
+    addLog(code, station, '不良', d.name);
+    setTimeout(() => { if (popup.classList.contains('reg')) hidePopup(); }, 1500);
+  } catch (e) {
+    showPopup('err', code, ['不良登记失败：' + (e && e.message ? e.message : e)]); beep(false);
+  } finally {
+    busy = false; input.value = ''; focusInput();
+  }
+}
+async function initReg() {
+  try {
+    regTable = await bitable.base.getTable(REG_TABLE);
+    regF.code = await regTable.getFieldByName('条码');
+    regF.station = await regTable.getFieldByName('工站');
+    regF.def = await regTable.getFieldByName('不良缺陷');
+    try { regF.time = await regTable.getFieldByName('登记时间'); regTimeIsDate = (await regF.time.getType()) === 5; } catch (e) { regF.time = null; }
+    regStationOpts = await regF.station.getOptions();
+    const defTable = await bitable.base.getTable(DEF_TABLE);
+    defTableId = defTable.id;
+    const metas = await defTable.getFieldMetaList();
+    const pk = metas.find((m) => m.isPrimary) || metas[0];
+    const ids = await defTable.getRecordIdList();
+    defects = (await Promise.all(ids.map(async (id) => ({ id, name: ((await defTable.getCellString(pk.id, id)) || '').trim() })))).filter((d) => d.name);
+    regReady = defects.length > 0;
+    if (!regReady) $('status').dataset.regErr = '「不良缺陷库」里没有不良现象';
+  } catch (e) {
+    $('status').dataset.regErr = '连接「不良品登记」失败：' + (e && e.message ? e.message : e);
+  }
 }
 function hidePopup() { popup.className = 'popup'; if (camOn) resumeCam(); else focusInput(); }
 
@@ -228,6 +319,7 @@ async function init() {
   input.placeholder = touch ? '扫码枪扫入或手动输入后回车' : '请扫码…';
   $('cam-btn').disabled = false; $('photo-btn').disabled = false;
   if (!camAllowed()) { $('cam-btn').textContent = '📷 拍照扫码'; $('photo-btn').parentElement.hidden = true; }
+  await initReg();
   focusInput();
 }
 
@@ -275,9 +367,10 @@ async function submit(code) {
         '位数校验：' + res.len, '前6位校验：' + res.pre, '重码校验：' + res.dup,
       ];
       showPopup(ok ? 'ok' : 'ng', code, lines);
+      addRegButton(code);
       beep(ok);
       addLog(code, station, ok ? 'OK' : 'NG', lines.join('；'));
-      if (ok) setTimeout(() => { if (popup.classList.contains('ok')) hidePopup(); }, 1500);
+      if (ok) setTimeout(() => { if (popup.classList.contains('ok')) hidePopup(); }, regReady ? 2500 : 1500);
     }
   } catch (e) {
     showPopup('err', code, ['写入失败：' + (e && e.message ? e.message : e)]);
@@ -292,11 +385,13 @@ async function submit(code) {
 }
 
 input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.preventDefault(); submit(input.value.trim()); }
+  if (e.key === 'Enter') { e.preventDefault(); const c = input.value.trim(); input.value = ''; handleCode(c); }
   else if (e.key === 'Escape') hidePopup();
   else if (popup.classList.contains('show') && !busy && e.key.length === 1) popup.className = 'popup';
 });
-popup.addEventListener('click', hidePopup);
+popup.addEventListener('click', (e) => { if (busy || e.target.closest('#popup-defs')) return; hidePopup(); });
+$('m-check').addEventListener('click', (e) => { e.stopPropagation(); setMode('check'); });
+$('m-def').addEventListener('click', (e) => { e.stopPropagation(); setMode('def'); });
 $('cam-btn').addEventListener('click', (e) => { e.stopPropagation(); openCam(); });
 $('cam-close').addEventListener('click', (e) => { e.stopPropagation(); closeCam().then(focusInput); });
 $('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); pickPhoto(); });
