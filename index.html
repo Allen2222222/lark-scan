@@ -427,14 +427,18 @@ async function submit(code) {
       addLog(code, station, '?', '');
     } else {
       const ok = res.result.toUpperCase() === 'OK';
-      const missProc = !ok && res.proc && res.proc.toUpperCase() !== 'OK';
-      const lines = ok ? [station + ' · 全部校验通过'] : missProc ? [
+      const isDup = !ok && (res.dup || '').trim() !== '' && res.dup.trim().toUpperCase() !== 'OK';
+      const missProc = !ok && !isDup && res.proc && res.proc.toUpperCase() !== 'OK';
+      const lines = ok ? [station + ' · 全部校验通过'] : isDup ? [
+        '此条码已经扫描', '「' + station + '」工站已有这个条码的扫码记录', '请勿重复扫码，本次记为 NG',
+      ] : missProc ? [
         '漏工序：飞行测试未做', '此条码在飞行测试没有合格扫码记录', '请返回上一工序（飞行测试）',
       ] : [
         '位数校验：' + res.len, '前6位校验：' + res.pre, '重码校验：' + res.dup,
       ];
       showPopup(ok ? 'ok' : 'ng', code, lines);
-      if (missProc) $('popup-title').textContent = '漏工序';
+      if (isDup) $('popup-title').textContent = '重复条码';
+      else if (missProc) $('popup-title').textContent = '漏工序';
       else addRegButton(code);
       beep(ok);
       addLog(code, station, ok ? 'OK' : 'NG', lines.join('；'));
