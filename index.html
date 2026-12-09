@@ -44,6 +44,11 @@
   .modes button.on { background:#3370ff; color:#fff; font-weight:600; }
   body.defmode .modes { border-color:#f77234; } body.defmode .modes button { color:#f77234; } body.defmode .modes button.on { background:#f77234; color:#fff; }
   .popup.def { background:#f77234; } .popup.reg { background:#d25f00; }
+  body.fixmode .modes { border-color:#7b61ff; } body.fixmode .modes button { color:#7b61ff; } body.fixmode .modes button.on { background:#7b61ff; color:#fff; }
+  .popup.fix { background:#7b61ff; } .popup.fixed { background:#5a3fd6; } .popup.miss { background:#c2410c; }
+  #popup-defs .other { grid-column:1/-1; display:flex; gap:8px; }
+  #popup-defs .other input { flex:1; min-width:0; font-size:17px; padding:12px; border:2px solid #fff; border-radius:8px; color:#1f2329; }
+  #popup-defs .other button { flex:none; padding:12px 18px; }
   #popup-defs { display:grid; grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); gap:8px; width:100%; max-width:640px; margin-top:14px; }
   #popup-defs:empty { display:none; }
   #popup-defs button { padding:14px 8px; font-size:17px; font-weight:600; border:2px solid #fff; border-radius:8px; background:rgba(255,255,255,.15); color:#fff; cursor:pointer; }
@@ -53,7 +58,7 @@
 </head>
 <body>
   <h1>工站扫码</h1>
-  <div class="modes"><button id="m-check" type="button" class="on">扫码校验</button><button id="m-def" type="button">不良登记</button></div>
+  <div class="modes"><button id="m-check" type="button" class="on">扫码校验</button><button id="m-def" type="button">不良登记</button><button id="m-fix" type="button">维修登记</button></div>
   <div id="setup" hidden style="margin:8px 0;padding:10px;border:1px dashed #f77234;border-radius:6px;font-size:13px">
     <div id="setup-msg"></div>
     <button id="setup-btn" class="btn" type="button" style="margin-top:8px;padding:8px 12px;background:#f77234;border-color:#f77234">一键创建</button>
@@ -270,16 +275,18 @@ function showPopup(kind, code, lines) {
 }
 function setMode(m) {
   if (m === 'def' && !regReady) { showPopup('err', '不良登记不可用', [$('status').dataset.regErr || '没连上「不良品登记」表']); return; }
+  if (m === 'fix' && !fixReady) { showPopup('err', '维修登记不可用', [fixErr || '没连上「维修原因库」']); return; }
   mode = m;
-  $('m-check').className = m === 'check' ? 'on' : ''; $('m-def').className = m === 'def' ? 'on' : '';
+  $('m-check').className = m === 'check' ? 'on' : ''; $('m-def').className = m === 'def' ? 'on' : ''; $('m-fix').className = m === 'fix' ? 'on' : '';
   document.body.classList.toggle('defmode', m === 'def');
-  $('code-label').textContent = m === 'def' ? LABEL_DEF : LABEL_CHECK;
+  document.body.classList.toggle('fixmode', m === 'fix');
+  $('code-label').textContent = m === 'def' ? LABEL_DEF : m === 'fix' ? LABEL_FIX : LABEL_CHECK;
   focusInput();
 }
 function handleCode(code) {
   if (!code || busy) return;
   if (!curStaff()) { showPopup('err', '请先选择员工', ['在上方「员工姓名」里选择自己后再扫码']); beep(false); return; }
-  if (mode === 'def') openDefPicker(code); else submit(code);
+  if (mode === 'def') openDefPicker(code); else if (mode === 'fix') openFixPicker(code); else submit(code);
 }
 function openDefPicker(code) {
   const station = stationSel.value;
@@ -343,6 +350,125 @@ async function initReg() {
     $('status').dataset.regErr = '连接「不良品登记」失败：' + (e && e.message ? e.message : e);
   }
 }
+// ---------- 维修登记 ----------
+const FIX_TABLE = '维修原因库';
+const LABEL_FIX = '维修品 SN（扫入后选择维修原因）';
+let fixReady = false, fixErr = '', fixReasons = [], fixTableId = '', fixF = {};
+async function initFix() {
+  try {
+    if (!regTable) throw new Error('没连上「不良品登记」');
+    const t = await bitable.base.getTable(FIX_TABLE);
+    fixTableId = t.id;
+    const metas = await t.getFieldMetaList();
+    const pk = metas.find((m) => m.isPrimary) || metas[0];
+    const ids = await t.getRecordIdList();
+    fixReasons = (await Promise.all(ids.map(async (id) => ({ id, name: ((await t.getCellString(pk.id, id)) || '').trim() })))).filter((d) => d.name);
+    fixF.reason = await regTable.getFieldByName('维修原因');
+    fixF.other = await regTable.getFieldByName('其他维修原因');
+    fixF.status = await regTable.getFieldByName('维修状态');
+    try { fixF.time = await regTable.getFieldByName('维修时间'); if ((await fixF.time.getType()) !== 5) fixF.time = null; } catch (e) { fixF.time = null; }
+    try { fixF.by = await regTable.getFieldByName('维修人'); } catch (e) { fixF.by = null; }
+    fixReady = true;
+  } catch (e) {
+    fixErr = '维修登记初始化失败：' + (e && e.message ? e.message : e);
+  }
+}
+async function pendingRepairs(code) {
+  const key = code.trim().toUpperCase();
+  const out = [];
+  if (typeof regTable.getRecordsByPage !== 'function') { // 老版本宿主：逐条读取
+    const ids = await regTable.getRecordIdList();
+    for (const id of ids) {
+      const c = ((await regTable.getCellString(regF.code.id, id)) || '').trim().toUpperCase();
+      if (c !== key) continue;
+      const st = ((await regTable.getCellString(fixF.status.id, id)) || '').trim();
+      if (st !== '已维修') out.push({ id, def: ((await regTable.getCellString(regF.def.id, id)) || '').trim() });
+    }
+    return out;
+  }
+  let pageToken;
+  do {
+    const r = await regTable.getRecordsByPage({ pageSize: 200, pageToken, stringValue: true });
+    for (const rec of r.records) {
+      const f = rec.fields;
+      const c = String(f[regF.code.id] || '').trim().toUpperCase();
+      const st = String(f[fixF.status.id] || '').trim();
+      if (c === key && st !== '已维修') out.push({ id: rec.recordId, def: String(f[regF.def.id] || '').trim(), station: String(f[regF.station.id] || '').trim() });
+    }
+    pageToken = r.hasMore ? r.pageToken : undefined;
+  } while (pageToken);
+  return out;
+}
+async function openFixPicker(code) {
+  if (!fixReady) { showPopup('err', '维修登记不可用', [fixErr || '没连上「维修原因库」']); beep(false); return; }
+  if (busy) return;
+  busy = true;
+  showPopup('wait', code, ['正在查找不良登记…']);
+  let recs;
+  try { recs = await pendingRepairs(code); }
+  catch (e) { busy = false; showPopup('err', code, ['查找不良登记失败：' + (e && e.message ? e.message : e)]); beep(false); return; }
+  busy = false; input.value = '';
+  if (!recs.length) {
+    showPopup('err', code, ['此条码没有待维修的不良登记', '（没有登记过不良，或已经填写过维修原因）']);
+    $('popup-title').textContent = '无需维修登记';
+    beep(false);
+    return;
+  }
+  const defs = [...new Set(recs.map((r) => r.def).filter(Boolean))].join('、');
+  showPopup('fix', code, ['不良：' + (defs || '未注明') + (recs.length > 1 ? '（' + recs.length + ' 条）' : ''), '请选择维修原因']);
+  $('popup-title').textContent = '维修登记';
+  $('popup-hint').textContent = '点空白处或按 Esc 取消';
+  const box = $('popup-defs');
+  for (const r of fixReasons) {
+    const b = document.createElement('button'); b.type = 'button'; b.textContent = r.name;
+    b.addEventListener('click', (e) => { e.stopPropagation(); saveRepair(code, recs, r, ''); });
+    box.appendChild(b);
+  }
+  const ob = document.createElement('button'); ob.type = 'button'; ob.className = 'sub'; ob.textContent = '其他（手动输入）';
+  ob.addEventListener('click', (e) => {
+    e.stopPropagation();
+    ob.remove();
+    const row = document.createElement('div'); row.className = 'other';
+    const inp = document.createElement('input'); inp.placeholder = '输入维修原因'; inp.maxLength = 200;
+    const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = '确认';
+    const go = () => { const t = inp.value.trim(); if (!t) { inp.focus(); return; } saveRepair(code, recs, null, t); };
+    ok.addEventListener('click', (ev) => { ev.stopPropagation(); go(); });
+    inp.addEventListener('click', (ev) => ev.stopPropagation());
+    inp.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') { ev.preventDefault(); go(); } else if (ev.key === 'Escape') hidePopup(); });
+    row.appendChild(inp); row.appendChild(ok); box.appendChild(row);
+    setTimeout(() => inp.focus(), 0);
+  });
+  box.appendChild(ob);
+}
+async function saveRepair(code, recs, reason, otherText) {
+  if (busy) return;
+  busy = true;
+  const label = reason ? reason.name : otherText;
+  showPopup('wait', code, ['维修原因：' + label]);
+  try {
+    const v = {};
+    if (reason) v[fixF.reason.id] = { recordIds: [reason.id], tableId: fixTableId, text: reason.name, type: 'text' };
+    else v[fixF.other.id] = [{ type: 'text', text: otherText }];
+    if (fixF.time) v[fixF.time.id] = Date.now();
+    if (fixF.by && curStaff()) v[fixF.by.id] = opValue(curStaff());
+    await regTable.setRecords(recs.map((r) => ({ recordId: r.id, fields: v })));
+    showPopup('fixed', code, ['维修原因：' + label, '已记录，可以进入链路测试']);
+    $('popup-title').textContent = '维修已登记';
+    beep(true);
+    addLog(code, '维修', '维修', label);
+    setTimeout(() => { if (popup.classList.contains('fixed')) hidePopup(); }, 1800);
+  } catch (e) {
+    showPopup('err', code, ['维修登记失败：' + (e && e.message ? e.message : e)]); beep(false);
+  } finally {
+    busy = false; input.value = ''; focusInput();
+  }
+}
+function addFixButton(code) {
+  if (!fixReady) return;
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'sub'; b.textContent = '去填写维修原因 →';
+  b.addEventListener('click', (e) => { e.stopPropagation(); openFixPicker(code); });
+  $('popup-defs').appendChild(b);
+}
 function hidePopup() { popup.className = 'popup'; if (camOn) resumeCam(); else focusInput(); }
 
 function addLog(code, station, res, detail) {
@@ -372,6 +498,7 @@ async function init() {
     for (const [k, name] of Object.entries(F)) fields[k] = await table.getFieldByName(name);
     stationOptions = await fields.station.getOptions();
     try { fields.proc = await table.getFieldByName('工序校验'); } catch (e) { fields.proc = null; }
+    try { fields.fix = await table.getFieldByName('维修校验'); } catch (e) { fields.fix = null; }
     $('status').textContent = '已连接「' + TABLE + '」，请扫码';
     $('status').className = 'status ok';
   } catch (e) {
@@ -381,6 +508,7 @@ async function init() {
   }
   if (!camAllowed()) { $('cam-btn').textContent = '📷 拍照扫码'; $('photo-btn').parentElement.hidden = true; }
   await initReg();
+  await initFix();
   if (await checkSetup()) await loadStaff(); else updateGate();
 }
 
@@ -392,13 +520,14 @@ async function readResult(recordId) {
     if (sec >= 3) $('popup-hint').textContent = '表格正在计算校验结果… ' + sec + ' 秒';
     const r = (await table.getCellString(fields.result.id, recordId)) || '';
     if (r.trim()) {
-      const [len, pre, dup, proc] = await Promise.all([
+      const [len, pre, dup, proc, fix] = await Promise.all([
         table.getCellString(fields.len.id, recordId),
         table.getCellString(fields.pre.id, recordId),
         table.getCellString(fields.dup.id, recordId),
         fields.proc ? table.getCellString(fields.proc.id, recordId) : Promise.resolve('OK'),
+        fields.fix ? table.getCellString(fields.fix.id, recordId) : Promise.resolve('OK'),
       ]);
-      return { result: r.trim(), len, pre, dup, proc: (proc || 'OK').trim() };
+      return { result: r.trim(), len, pre, dup, proc: (proc || 'OK').trim(), fix: (fix || 'OK').trim() };
     }
     await new Promise((r) => setTimeout(r, 300));
   }
@@ -427,17 +556,21 @@ async function submit(code) {
       addLog(code, station, '?', '');
     } else {
       const ok = res.result.toUpperCase() === 'OK';
-      const isDup = !ok && (res.dup || '').trim() !== '' && res.dup.trim().toUpperCase() !== 'OK';
-      const missProc = !ok && !isDup && res.proc && res.proc.toUpperCase() !== 'OK';
-      const lines = ok ? [station + ' · 全部校验通过'] : isDup ? [
+      const missFix = !ok && res.fix && res.fix.toUpperCase() !== 'OK';
+      const isDup = !ok && !missFix && (res.dup || '').trim() !== '' && res.dup.trim().toUpperCase() !== 'OK';
+      const missProc = !ok && !missFix && !isDup && res.proc && res.proc.toUpperCase() !== 'OK';
+      const lines = ok ? [station + ' · 全部校验通过'] : missFix ? [
+        '漏填维修记录', '此条码有不良登记，但还没有填写维修原因', '请先在「维修登记」里选择维修原因，再进行链路测试',
+      ] : isDup ? [
         '此条码已经扫描', '「' + station + '」工站已有这个条码的扫码记录', '请勿重复扫码，本次记为 NG',
       ] : missProc ? [
         '漏工序：飞行测试未做', '此条码在飞行测试没有合格扫码记录', '请返回上一工序（飞行测试）',
       ] : [
         '位数校验：' + res.len, '前6位校验：' + res.pre, '重码校验：' + res.dup,
       ];
-      showPopup(ok ? 'ok' : 'ng', code, lines);
-      if (isDup) $('popup-title').textContent = '重复条码';
+      showPopup(ok ? 'ok' : missFix ? 'miss' : 'ng', code, lines);
+      if (missFix) { $('popup-title').textContent = '漏填维修记录'; addFixButton(code); }
+      else if (isDup) $('popup-title').textContent = '重复条码';
       else if (missProc) $('popup-title').textContent = '漏工序';
       else addRegButton(code);
       beep(ok);
@@ -467,11 +600,12 @@ staffSel.addEventListener('focus', () => { loadStaff().catch(() => {}); });
 $('setup-btn').addEventListener('click', (e) => { e.stopPropagation(); runSetup(); });
 $('m-check').addEventListener('click', (e) => { e.stopPropagation(); setMode('check'); });
 $('m-def').addEventListener('click', (e) => { e.stopPropagation(); setMode('def'); });
+$('m-fix').addEventListener('click', (e) => { e.stopPropagation(); setMode('fix'); });
 $('cam-btn').addEventListener('click', (e) => { e.stopPropagation(); openCam(); });
 $('cam-close').addEventListener('click', (e) => { e.stopPropagation(); closeCam().then(focusInput); });
 $('photo-btn').addEventListener('click', (e) => { e.stopPropagation(); pickPhoto(); });
 $('photo-in').addEventListener('change', () => scanPhoto($('photo-in').files[0]));
-document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== staffSel && e.target !== input) setTimeout(focusInput, 0); });
+document.addEventListener('click', (e) => { if (e.target !== stationSel && e.target !== staffSel && e.target !== input && !e.target.closest('#popup-defs .other')) setTimeout(focusInput, 0); });
 
 init();
 
